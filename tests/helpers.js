@@ -156,6 +156,7 @@ export function makeCtx(workspace, options = {}) {
   if (options.list !== false) fs.list = options.list ?? brokerList
 
   const run = options.run ?? runProcess
+  const background = options.background ?? null
   return {
     workspace,
     fs,
@@ -163,6 +164,10 @@ export function makeCtx(workspace, options = {}) {
       run(request) {
         return run(request)
       },
+      // Only present when a test asked for it: a tool that calls
+      // `ctx.process.background` without one must fail loudly, exactly as it
+      // would against a host that never granted the capability.
+      ...(background === null ? {} : { background }),
     },
     log: {
       debug() {},
@@ -171,6 +176,69 @@ export function makeCtx(workspace, options = {}) {
       error() {},
     },
     ...(options.ctx ?? {}),
+  }
+}
+
+/** One `background.*` snapshot, with every field a tool reads. */
+export function backgroundSnapshot(patch = {}) {
+  const startedAt = patch.startedAt ?? 1734000012000
+  return {
+    id: 'bg_7f3a1c02',
+    command: 'node',
+    args: [],
+    status: 'running',
+    exitCode: null,
+    signal: null,
+    killSignal: null,
+    startedAt,
+    endedAt: null,
+    cursor: 0,
+    size: 0,
+    more: false,
+    droppedBytes: 0,
+    output: '',
+    truncated: false,
+    capped: false,
+    readCursor: 0,
+    logPath: '.z1/bg/bg_7f3a1c02/out.log',
+    ...patch,
+  }
+}
+
+/**
+ * A fake `ctx.process.background`.
+ *
+ * The tools are a formatting layer over four RPCs, so every reply shape is a
+ * pure function of what the host returns. This fake is how the tests pin that
+ * text byte for byte without a child process or a `.z1/bg` directory — the
+ * behaviour behind it (spawn, compaction, group kill) is `z1-sdk`'s suite.
+ */
+export function fakeBackground(options = {}) {
+  const calls = []
+  const record = (name, request) => {
+    calls.push(request === undefined ? [name] : [name, request])
+  }
+  return {
+    calls,
+    async start(request) {
+      record('start', request)
+      if (options.start !== undefined) return await options.start(request)
+      return backgroundSnapshot({ command: request.command, args: request.args, cwd: request.cwd, pid: 4242 })
+    },
+    async output(request) {
+      record('output', request)
+      if (options.output !== undefined) return await options.output(request)
+      return backgroundSnapshot({})
+    },
+    async stop(request) {
+      record('stop', request)
+      if (options.stop !== undefined) return await options.stop(request)
+      return backgroundSnapshot({})
+    },
+    async list() {
+      record('list')
+      return options.list ?? []
+    },
   }
 }
 

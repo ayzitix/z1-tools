@@ -63,10 +63,10 @@ channel, and a command whose output is not text is reported as
 | `mkdir` | `{ path, mode?, recursive? }` | `created <path>[ with mode 0755]` (the real mode after umask) or `exists <path> (directory)` |
 | `move` | `{ from, to, overwrite? }` | `moved <from> -> <to>[ (copied across devices)][, replaced the previous entry]` |
 | `shell` | `{ command, args?, cwd?, timeoutMs?, stdin?, env?, maxOutputBytes? }` | `exit <code>` / `killed <signal> (…)`, then stdout/stderr |
-| `process.start` | `{ command, args?, cwd?, env? }` | `started <id> — running (pid N)` and the next call to make |
-| `process.output` | `{ id, cursor?, limit? }` | status, cursor range, `---`, output text |
-| `process.kill` | `{ id, signal? }` | `killed (SIGTERM)` or `stopping (SIGTERM sent, pid N)` |
-| `process.list` | `{ all?, limit? }` | one row per task: status, age, output size, cwd, argv; `limit` bounds finished rows with or without `all` |
+| `background.start` | `{ command, args?, cwd?, env? }` | `started <id> — running (pid N)` and the next call to make |
+| `background.output` | `{ id, cursor?, limit? }` | status, byte cursor range, `---`, output text |
+| `background.stop` | `{ id, signal? }` | `killed (SIGTERM)` or `stopping (SIGTERM sent, pid N)` |
+| `background.list` | `{ all?, limit? }` | one row per task: state, pid, age, output bytes, cwd, argv; `limit` bounds finished rows with or without `all` |
 | `git.status` | `{ maxBytes? }` | `branch … \| staged N unstaged N untracked N conflicts N`, then `XY path` |
 | `git.diff` | `{ path?, mode?, staged?, ref?, untracked?, maxBytes? }` | stat (the default), patch, numstat or name-status, plus an untracked section |
 | `git.log` | `{ path?, maxCount?, ref?, author?, since?, merges?, maxBytes? }` | `hash  ISO date  author  subject`, newest first (`limit` is an alias of `maxCount`) |
@@ -104,7 +104,7 @@ only when the path its target would have is inside. Every walk asserts its base
 is below the real root, so a caller cannot bypass the check with a raw path.
 The check applies to `read`, `write`, `edit`, `apply_patch`, `list`, `glob`,
 `grep`, `tree`, `stat`, `mkdir`, `move` (both ends), `shell.cwd`,
-`process.start.cwd` and the git pathspec; only `system.info` reports the
+`background.start.cwd` and the git pathspec; only `system.info` reports the
 workspace path itself.
 
 Results display a workspace-relative path when the target is inside the
@@ -378,30 +378,44 @@ denying it.
 
 ## Background tasks
 
-`process.start` runs a dev server or watcher without blocking, `process.output`
-reads what it printed, `process.kill` stops it and `process.list` shows what is
-running. The host owns the child, so a task survives a run but not the runtime:
-closing z1 kills it.
+`background.start` runs a dev server or watcher without blocking,
+`background.output` reads what it printed, `background.stop` stops it and
+`background.list` shows what is running. The host owns the child and writes its
+output to `.z1/bg/<id>/out.log`, so a task survives a run and a turn; it dies on
+`runtime.close()`, on `background.stop`, and on a `process.on('exit')` hook that
+SIGKILLs every group even when z1 is killed outright.
 
-- `cursor` is a **character** offset in the retained output, not a byte offset,
-  and `limit` is characters (1–65536, default 65536); the call returns the head
-  of the range, so a large backlog arrives in several pieces with `more: true`.
+- `cursor` is a **byte** offset, absolute over the whole stream and monotonic —
+  not a character offset, not file-relative. `limit` is bytes (1–1048576,
+  default 65536); the call returns the head of the range, so a large backlog
+  arrives in several pieces with `more: true`.
+- `out.log` never exceeds 8 MiB: a compaction keeps the newest 4 MiB and adds
+  the removed length to `droppedBytes`. A cursor below that window still
+  succeeds and says exactly how much was dropped; `droppedBytes + out.log size`
+  is always `size`.
 - Output is readable after the process exits, which is the only way to see why a
-  task died; the reply always carries the exit code or signal.
-- Output beyond the retained tail is reported as dropped, never silently
-  skipped, and a non-text stream appears as `(binary output, N bytes)`.
-- `process.kill` accepts `SIGTERM` (default), `SIGKILL`, `SIGINT`, `SIGHUP` and
-  `SIGQUIT`; SIGKILL follows automatically after 2 s if the child ignores the
-  signal. A reply of `stopping` means the exit has not been observed yet — read
-  it again with `process.output`.
-- `process.list` shows running tasks plus the last 5 finished ones; `all: true`
-  includes every finished task, and `limit` (1–200) bounds the finished rows
-  whether or not `all` is set (the newest are kept), with the omitted count
-  printed.
-- `process.start` merges `env` over the inherited allowlist and rejects a
-  non-string argument or variable instead of dropping it silently. A command
-  that fails instantly (port taken, missing binary) is reported as exited,
-  together with its output, instead of as "running".
+  task died; the reply always carries the exit code or signal. A read never
+  splits a UTF-8 character, and a non-text chunk appears as `<binary N bytes>`.
+- `background.stop` accepts `SIGTERM` (default), `SIGKILL`, `SIGINT`, `SIGHUP`
+  and `SIGQUIT`; the signal goes to the whole process group, so grandchildren
+  die with it, and SIGKILL follows automatically after 2 s if the child ignores
+  it. A reply of `stopping` means the exit has not been observed yet — read it
+  again with `background.output`. Stopping a task that already exited is not an
+  error.
+- `background.list` shows running tasks plus the last 5 finished ones;
+  `all: true` includes every finished task, and `limit` (1–200) bounds the
+  finished rows whether or not `all` is set (the newest are kept), with the
+  omitted count printed.
+- `background.start` merges `env` over the inherited allowlist — the same
+  `baseProcessEnv()` a `shell` call gets — and rejects a non-string argument or
+  variable name instead of dropping it silently. It asks for no stdin, no shell
+  line and no timeout: a task has no deadline, which is the whole point. A
+  command that fails instantly (port taken, missing binary) is reported as
+  exited, together with its output, instead of as "running".
+- At most 16 tasks run at once; the seventeenth is refused with the id of the
+  call that frees one. `process.start`, `process.output`, `process.kill` and
+  `process.list` are retired aliases: they answer `E_RETIRED` with the
+  replacement name, because the cursor unit changed.
 
 ## Search and ignore rules
 
@@ -639,6 +653,41 @@ z1 run graph.json --modules-dir /tmp/z1-modules --approve ask
 
 Any graph node that calls the run's tool service (for example `z1.agent.loop`)
 now sees the table above.
+
+## Declared mutations
+
+`services.tools.mutations(name, args)` answers one question the host needs
+*before* it dispatches a call: which paths will this change? It is pure —
+decided from the arguments alone, no I/O — because a checkpoint is taken
+before the tool runs, so the declaration is a promise, not a report.
+
+| tool | answer |
+|---|---|
+| `write`, `edit` | one `{ path, op: 'write' }`; `[]` for a provable no-op |
+| `apply_patch` | one `{ path, op: 'write' }` per target, deduped, in patch order |
+| `mkdir` | one `{ path, op: 'mkdir' }` |
+| `move` | one `{ path: from, op: 'move', to }` |
+| `shell`, `background.start` | `[{ path: '', op: 'opaque' }]` |
+| `read`, `list`, `glob`, `grep`, `tree`, `stat`, `system.info`, `git.*`, `plan.read`, `background.output/stop/list`, retired `todo.*` and `process.*` | `[]` |
+| `plan.write`, `task.update`, `task.remove` | `[]` |
+| anything else | throws `unknown tool "<name>"`, exactly like `call` |
+
+A provable no-op is an `edit` whose two texts are identical, or whose
+`oldText` is whitespace-only (which `edit` refuses before it reads the file).
+An `apply_patch` that does not parse answers `[]` for the same reason: it
+changes no byte, so it must not consume a checkpoint number.
+
+`shell` and `background.start` declare `opaque` because they may change any file
+and cannot name one: a rewind reports those entries as not restorable instead
+of pretending they had no effect. `plan.write`, `task.update` and
+`task.remove` declare nothing on purpose — the plan has one writer and one
+revision guard, and restoring it behind that writer's back would produce a
+revision the next `task.update` refuses.
+
+The declaration is **not** capped: the 32-file cap belongs to the host, which
+can only report `34 files over the 32-file cap` if it is told about 34. A tool
+that declares nothing is not checkpointed, and the host logs one line rather
+than failing the call.
 
 ## Tests
 

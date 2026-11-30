@@ -22,6 +22,14 @@
  * never re-encode it. `edit` also accepts Claude Code's
  * `old_string`/`new_string` aliases.
  *
+ * `services.tools.mutations(name, args)` is the same module answering a second
+ * question: which paths a call is about to change. It is pure — arguments only,
+ * no I/O — because the host takes a checkpoint *before* dispatch, so a
+ * declaration is a promise it snapshots rather than an after-the-fact report.
+ * `shell` and `background.start` declare `opaque`: they may change any file and
+ * cannot name one, and a rewind says so instead of pretending they had no
+ * effect. See `lib/mutations.js` for the table.
+ *
  * The plan is one document, `.z1/plan.json`, and one owner: `plan.read`,
  * `plan.write`, `task.update` and `task.remove` patch it a task at a time and
  * never accept it whole, so a status cannot be rewritten by resending a list.
@@ -41,14 +49,15 @@ import { editTool, mkdirTool, moveTool, readTool, statTool, writeTool } from './
 import { gitDiff, gitLog, gitStatus } from './lib/git.js'
 import { systemInfo } from './lib/meta.js'
 import { applyPatch } from './lib/patch.js'
+import { toolMutations } from './lib/mutations.js'
 import { planRead, planWrite, taskRemove, taskUpdate } from './lib/plan.js'
 import { globTool, grepTool, listTool, treeTool } from './lib/search.js'
 import {
-  killTool as processKillTool,
-  listTool as processListTool,
-  outputTool as processOutputTool,
-  startTool as processStartTool,
-} from './lib/process.js'
+  listTool as backgroundListTool,
+  outputTool as backgroundOutputTool,
+  startTool as backgroundStartTool,
+  stopTool as backgroundStopTool,
+} from './lib/background.js'
 import { shellTool } from './lib/shell.js'
 
 const PATH_DESCRIPTION =
@@ -269,7 +278,7 @@ export const TOOL_SCHEMAS = [
   {
     name: 'shell',
     description:
-      'Run one command as argv (never a shell string) and block until it exits, so use `process.start` for a server or watcher; it returns `exit <code>` or `killed <signal> (timeout after <ms> ms)`, then stdout and stderr in the order they were written. Exceeding `maxOutputBytes` does not kill the child: the excess is read and discarded, the real exit status is kept, and the output ends with `… output capped at N bytes`. Timeout defaults to 30 s (max 300 s).',
+      'Run one command as argv (never a shell string) and block until it exits, so use `background.start` for a server or watcher; it returns `exit <code>` or `killed <signal> (timeout after <ms> ms)`, then stdout and stderr in the order they were written. Exceeding `maxOutputBytes` does not kill the child: the excess is read and discarded, the real exit status is kept, and the output ends with `… output capped at N bytes`. Timeout defaults to 30 s (max 300 s).',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -307,15 +316,18 @@ export const TOOL_SCHEMAS = [
     },
   },
   {
-    name: 'process.start',
+    name: 'background.start',
     description:
-      'Start a long-running command (a dev server, a watcher) and return its task id immediately. Read it with `process.output`, stop it with `process.kill`, see everything with `process.list`; use `shell` for anything that exits.',
+      'Start a command that does not exit (a dev server, a watcher, a long build) and return its task id immediately; the child outlives the call and its output goes to .z1/bg/<id>/out.log. Use `shell` for anything that exits. Read it with `background.output`, stop it with `background.stop`, see everything with `background.list`. Not a sandbox: the same process grant as `shell` decides which executables are reachable.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['command'],
       properties: {
-        command: { type: 'string', description: 'Executable, resolved on PATH.' },
+        command: {
+          type: 'string',
+          description: 'One executable name resolved on PATH, or an absolute path. Never a shell line.',
+        },
         args: {
           type: 'array',
           items: { type: 'string' },
@@ -328,45 +340,45 @@ export const TOOL_SCHEMAS = [
         env: {
           type: 'object',
           additionalProperties: { type: 'string' },
-          description: 'Extra variables merged over the inherited environment (these win); values must be strings.',
+          description: 'Extra variables merged over the inherited allow-list (these win); values must be strings.',
         },
       },
     },
   },
   {
-    name: 'process.output',
+    name: 'background.output',
     description:
-      'Read a task\'s output after `cursor` (a character offset, default 0), including after it exited. The reply carries the status, a `more` flag, the next cursor and the head of the range; output beyond the retained tail is reported as dropped, and non-text output as a binary marker.',
+      'Read what a task printed, from `cursor` in bytes, at most `limit` bytes (default 65536, max 1048576). The reply always states `size` and the next cursor, so call again with it to follow. A cursor older than the retained window (the newest 4 MiB of a long log) is answered with a note that says how much was dropped. Never blocks: a task still running returns what it has.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['id'],
       properties: {
-        id: { type: 'string', description: 'Task id returned by process.start.' },
+        id: { type: 'string', description: 'Task id returned by background.start.' },
         cursor: {
           type: 'integer',
           minimum: 0,
-          description: 'Character offset from the previous call; omit for the start.',
+          description: 'Absolute byte offset from a previous reply; omit for the start.',
         },
         limit: {
           type: 'integer',
           minimum: 1,
-          maximum: 65536,
-          description: 'Characters to return, keeping the head; defaults to 65536.',
+          maximum: 1048576,
+          description: 'Bytes to return, keeping the head of the range; defaults to 65536.',
         },
       },
     },
   },
   {
-    name: 'process.kill',
+    name: 'background.stop',
     description:
-      'Stop a task: the signal (default SIGTERM) is sent and SIGKILL follows automatically after 2 s if it is still running. A reply of `stopping` means it had not exited yet, so check with `process.output`.',
+      'Stop a task: `signal` (default SIGTERM) goes to the whole process group, so grandchildren die with it, and SIGKILL follows automatically after 2 s. A reply of `stopping` means it had not exited yet — check with `background.output`. Stopping a task that already exited is not an error.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['id'],
       properties: {
-        id: { type: 'string', description: 'Task id returned by process.start.' },
+        id: { type: 'string', description: 'Task id returned by background.start.' },
         signal: {
           type: 'string',
           enum: ['SIGTERM', 'SIGKILL', 'SIGINT', 'SIGHUP', 'SIGQUIT'],
@@ -376,9 +388,9 @@ export const TOOL_SCHEMAS = [
     },
   },
   {
-    name: 'process.list',
+    name: 'background.list',
     description:
-      'List tasks with status, exit code or signal, cwd, age and output size: running ones plus the last 5 finished by default. `all: true` shows every finished task; `limit` bounds how many finished tasks are shown whether or not `all` is set (the newest are kept), and an omitted task count is printed.',
+      'One row per task: state, pid, age, output size, cwd and argv. Running tasks first, then the last 5 finished ones; `all` shows every finished task and `limit` (1-200) bounds them. The last line names the next call.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -646,10 +658,10 @@ export const HANDLERS = {
   mkdir: mkdirTool,
   move: moveTool,
   shell: shellTool,
-  'process.start': processStartTool,
-  'process.output': processOutputTool,
-  'process.kill': processKillTool,
-  'process.list': processListTool,
+  'background.start': backgroundStartTool,
+  'background.output': backgroundOutputTool,
+  'background.stop': backgroundStopTool,
+  'background.list': backgroundListTool,
   'git.status': gitStatus,
   'git.diff': gitDiff,
   'git.log': gitLog,
@@ -672,6 +684,18 @@ export const RETIRED_TOOLS = {
     'todo.write: E_RETIRED todo.write is retired; use plan.write (goal, tasks) and task.update (one task). ' +
     '.z1/todos.json was migrated into .z1/plan.json.',
   'todo.read': 'todo.read: E_RETIRED todo.read is retired; call plan.read.',
+  // A tool rename is a breaking change to a saved prompt, and a resumed
+  // transcript still contains these calls. Not silently forwarded: the cursor
+  // unit changed from characters to bytes, and a stale prompt that kept working
+  // would let two readers disagree about the number.
+  'process.start':
+    'process.start: E_RETIRED process.start is now background.start; same arguments, same id. Call background.start.',
+  'process.output':
+    'process.output: E_RETIRED process.output is now background.output; same cursor, now counted in bytes. Call background.output.',
+  'process.kill':
+    'process.kill: E_RETIRED process.kill is now background.stop; same id and signal. Call background.stop.',
+  'process.list':
+    'process.list: E_RETIRED process.list is now background.list; same arguments. Call background.list.',
 }
 
 export const services = {
@@ -681,7 +705,19 @@ export const services = {
       return TOOL_SCHEMAS
     },
 
-    /** Run one tool by name. Unknown names, retired names and bad arguments throw. */
+
+    /**
+     * Which paths a call is about to change, from its arguments alone.
+     *
+     * A declaration is a promise the host snapshots before it dispatches the
+     * call, so it must be pure and it must be honest: `shell` and
+     * `background.start` answer `opaque` because they can change any file and
+     * cannot say which, and a name this module does not answer throws rather
+     * than claiming the call writes nothing.
+     */
+    mutations(name, args) {
+      return toolMutations(name, args)
+    },    /** Run one tool by name. Unknown names, retired names and bad arguments throw. */
     async call(name, args) {
       if (typeof name !== 'string' || name.length === 0) {
         throw new Error('tool name must be a non-empty string')
