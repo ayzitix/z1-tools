@@ -2,7 +2,8 @@
 
 A worker-mode `tools` service for `z1`: a small, well-behaved tool stack an
 agent graph can drive — read, write, patch, search, shell, background tasks,
-read-only git and a workspace todo list. It is a self-contained module, not host code:
+read-only git, and a plan the agent owns (`plan.read`, `plan.write`,
+`task.update`, `task.remove`). It is a self-contained module, not host code:
 the entry is plain ESM with `node:` builtins only, and the manifest's grant
 decides how far it can reach.
 
@@ -13,7 +14,7 @@ decides how far it can reach.
 
 ## Repository and install
 
-Current version: **0.1.9** (`manifest.json`, id `com.z1.tools`).
+Current version: **0.2.0** (`manifest.json`, id `com.z1.tools`).
 
 ```sh
 git clone https://github.com/ayzitix/z1-tools ~/Projects/z1-tools
@@ -70,8 +71,10 @@ channel, and a command whose output is not text is reported as
 | `git.diff` | `{ path?, mode?, staged?, ref?, untracked?, maxBytes? }` | stat (the default), patch, numstat or name-status, plus an untracked section |
 | `git.log` | `{ path?, maxCount?, ref?, author?, since?, merges?, maxBytes? }` | `hash  ISO date  author  subject`, newest first (`limit` is an alias of `maxCount`) |
 | `system.info` | `{}` | six lines: os, node, shell (base name and dialect, e.g. `zsh (POSIX)`), now, workspace, git |
-| `todo.write` | `{ items: [{ text, status? }] }` | `wrote .z1/todos.json (<n> items, <previous state>)` |
-| `todo.read` | `{}` | a count header and `[ ] 1. text` lines |
+| `plan.read` | `{}` | the plan as text: `plan: <goal>`, `revision N · K tasks: …`, one `[~] id · title · ← deps · owner` line per task, then `unblocked:` and `blocked:` |
+| `plan.write` | `{ goal?, tasks?, reset?, revision? }` | `plan: wrote .z1/plan.json · revision N · K tasks (added A[, goal set])`, `plan: reset .z1/plan.json · revision N · K tasks (dropped D finished)` or `plan: no change (revision N)` |
+| `task.update` | `{ id, status?, title?, note?, owner?, dependsOn?, revision? }` | `task: <id> → <status> · revision N[ · unblocked now: …]` or `task: <id> → <status> · no change (revision N)` |
+| `task.remove` | `{ id, revision? }` | `task: dropped <id> · revision N · K tasks left` |
 
 Every failure throws an `Error` that names the path or argument at fault. Tools
 that discover positions use `path:line` (`grep`), so a line from one result can
@@ -185,10 +188,11 @@ read first.
 
 ### Write safety
 
-`write`, `edit`, `apply_patch` and `todo.write` never truncate the target: the
-content goes to a sibling temp file (`<name>.z1-tmp-<pid>-<rand>`) and is
-renamed into place, so a failure leaves the old bytes. An existing file keeps
-its mode; `todo.write` forces `0600` and creates `.z1` as `0700`. A kept mode is
+`write`, `edit`, `apply_patch`, `plan.write`, `task.update` and `task.remove`
+never truncate the target: the content goes to a sibling temp file
+(`<name>.z1-tmp-<pid>-<rand>`) and is renamed into place, so a failure leaves
+the old bytes. An existing file keeps its mode; the plan tools force `0600`
+and create `.z1` as `0700`. A kept mode is
 reported only when it is not an ordinary `0644` file or `0755` executable, and a
 result the owner cannot read (no owner read bit, e.g. `0000`) always adds a
 `warning: the resulting file is not readable` note.
@@ -234,24 +238,143 @@ prefix, not by context: a quoted line that begins with `*** Begin Patch`,
 containing such a line cannot be patched in — rewrite the whole file with
 `write` instead.
 
-### Todo list
+### The plan
 
-`todo.write` replaces `.z1/todos.json` with `{ "items": [{ "text", "status" }] }`.
-Statuses are `pending`, `in_progress` and `done`; `pending` is the default. Caps
-are 500 items and 2000 characters of text per item, and the write is atomic with
-mode `0600`.
+`.z1/plan.json` is one document per workspace: the model owns it through the
+four tools below, and the console renders it from the file without ever writing
+it.
 
-`todo.read` returns one line per item (`[ ] 1. text`, `[~]` for in_progress,
-`[x]` for done) under a `todos <n> items: …` header, rather than pretty JSON,
-because the JSON cost about twice the tokens for the same list. A missing, empty
-or whitespace-only file reads as `no todos`; a bad item is reported by index and
-normalised (`status` unknown -> pending, empty text skipped, long text clipped).
-Unknown top-level and item keys are not preserved by a read/write round trip, so
-the on-disk shape stays exactly `{ items: [{ text, status }] }`.
+```json
+{
+  "schemaVersion": 1,
+  "revision": 3,
+  "goal": "Ship item 1",
+  "createdAt": "2026-02-03T09:12:44.118Z",
+  "updatedAt": "2026-02-03T09:31:02.004Z",
+  "migratedFrom": {
+    "path": ".z1/todos.json",
+    "sha256": "9f2c1d0a4b6e8f2a5c7d9e1b3f5a7c9d1e3f5a7c9d1e3f5a7c9d1e3f5a7c9d1e",
+    "items": 2,
+    "at": "2026-02-03T09:12:44.118Z"
+  },
+  "tasks": [
+    {
+      "id": "write-plan-tools",
+      "title": "Add plan.read, plan.write and task.update",
+      "status": "in_progress",
+      "dependsOn": ["read-meta-js"],
+      "owner": "main",
+      "note": "z1-tools/lib/plan.js",
+      "createdAt": "2026-02-03T09:12:44.118Z",
+      "updatedAt": "2026-02-03T09:31:02.004Z"
+    }
+  ]
+}
+```
 
-`todo.write` refuses if this process read the list and the file then changed
-(`todo.write: ".z1/todos.json" changed since todo.read`), without adding a
-schema field.
+Statuses are `pending`, `in_progress`, `done`, `blocked` and `cancelled`, with
+at most one task `in_progress` in the whole file. Caps are 200 tasks, 500
+characters of title, 2000 of note, 240 of goal, 32 dependencies per task and 50
+new tasks per call (and 262144 bytes for the whole file, which no writer may
+exceed: a patch that would is refused with `E_TOO_BIG` **before** the rename and
+the previous document survives); `owner` is `main` or `subagent:<name>`. The file is written
+with two-space indent, a trailing newline and mode `0600`, and `.z1` is created
+`0700`. Unknown top-level and unknown task keys are dropped on read, and a task
+field that breaks the contract rejects the whole document (`E_CORRUPT`) instead
+of half-rendering it: a task the tools cannot patch is a task that lies.
+
+Every writer holds `.z1/plan.lock` (created exclusively, retried every 25 ms for
+at most 3 s, broken only when it is already 20 s old) across its whole
+read-validate-write, so two sessions cannot both pass the revision guard: the
+loser answers `E_REVISION` or `E_BUSY` and no update is lost.
+
+No tool accepts the document, so a status can never be rewritten by resending a
+list:
+
+- `plan.write` creates the file and patches its header. `goal` replaces the
+  goal, `tasks` are appended after the existing ones (ids are generated from the
+  title when omitted), and `reset: true` drops every task once all of them are
+  `done` or `cancelled` — otherwise it answers `E_OPEN_TASKS` and writes
+  nothing. A new task may start `pending` or `in_progress`, never `done`,
+  `blocked` or `cancelled`.
+- `task.update` patches exactly one task by `id` — its `status`, `title`,
+  `note`, `owner` or whole `dependsOn` list — and moves only that task's
+  `updatedAt`. Re-sending a value the task already holds answers `no change`
+  without a write. `in_progress` and `done` need every dependency `done` or
+  `cancelled` (`E_DEPENDENCY_UNMET`), and a change that would strand a finished
+  or running *dependent* — reverting a `done` task to `pending` under one — is
+  refused with `E_DEPENDENT_UNMET` naming that dependent.
+- `task.remove` drops one task, for a task that should never have existed. A
+  task another task depends on is refused (`E_HAS_DEPENDENTS`, with the
+  dependents named) so no edge ever dangles; a task that will not be done is
+  `cancelled`, because the plan is also a record of decisions.
+
+`revision` is the compare-and-set token: `1` on create, plus one per successful
+write, never reused. Pass the revision you read and a changed file is refused
+with `E_REVISION` before anything is written; omit it and the per-process guard
+answers `E_STALE` when the bytes changed since this process last read or wrote
+them, which is the guard `todo.write` used. Every write goes through a sibling
+temp file renamed into place, so a crash leaves the previous plan intact, and
+every refusal leaves the file byte-identical.
+
+A `dependsOn` edge means *cannot start before*. A dependency is satisfied when
+it is `done` or `cancelled`; `in_progress` and `done` require every dependency
+satisfied (`E_DEPENDENCY_UNMET` names them, and the escape hatch is `blocked`,
+never a bypass flag); a `dependsOn` that would close a cycle answers
+`E_CYCLE "a" → "b" → "a"; nothing was written. Remove one of these dependsOn edges.`
+and a second `in_progress` answers `E_BUSY`.
+
+`plan.read` returns the plan as text — one glyph line per task in file order
+(`[ ]` pending, `[~]` in_progress, `[x]` done, `[!]` blocked, `[-]` cancelled)
+under `revision N · K tasks: …` with the five counts in a fixed order, then
+`unblocked:` and `blocked:`:
+
+```
+plan: Ship item 1: tasks and a plan the agent owns
+revision 3 · 5 tasks: 1 done, 1 in_progress, 2 pending, 1 blocked, 0 cancelled
+[x] read-meta-js · Read z1-tools/lib/meta.js · main
+[~] write-plan-tools · Add plan.read, plan.write and task.update · ← read-meta-js · main
+[ ] tests · Unit tests for the plan tools · ← write-plan-tools · main
+[ ] docs · Document the plan tools · main
+[!] live-run · One live model run through z1 · ← tests · main
+unblocked: docs
+blocked: tests ← write-plan-tools (in_progress)
+```
+
+A `[!]` task is not repeated in the `blocked:` line: it states its own reason in
+its note. A missing plan reads `no plan (.z1/plan.json)` and creates nothing.
+The answer is capped at 64 KiB with `… (truncated: tasks 1-N of M; output capped
+at 64 KiB)`, and every value that reaches it is escaped like every other tool
+result, so a hand-edited plan cannot drive a terminal.
+
+`.z1/todos.json` is migrated once, eagerly and never destructively: the first
+plan call on a workspace that has the old file and no plan imports one task per
+item (title from `text`, `note` when the text did not fit in 500 characters,
+`dependsOn: []`, `owner: main`) into a plan whose `migratedFrom` records the
+literal path, the sha256 of the bytes imported, how many tasks and when. The old
+file is never written, never deleted and never read again — not even after
+`plan.write reset`, so a reset cannot resurrect an old list. A `todos.json` that
+is not valid JSON creates an empty plan and says so in one `!` line; a later
+edit to it is reported once per read
+(`! .z1/todos.json changed since migration (N items now); its items are not in the plan`)
+without re-importing anything.
+
+`todo.write` and `todo.read` are retired, and answered rather than left as
+`unknown tool`, because a resumed transcript still contains calls to them:
+
+```
+todo.write: E_RETIRED todo.write is retired; use plan.write (goal, tasks) and task.update (one task). .z1/todos.json was migrated into .z1/plan.json.
+todo.read: E_RETIRED todo.read is retired; call plan.read.
+```
+
+Error codes: `E_ARG`, `E_PATH`, `E_IO`, `E_TOO_BIG`, `E_CORRUPT`, `E_VERSION`,
+`E_NO_PLAN`, `E_DUPLICATE_ID`, `E_UNKNOWN_ID`, `E_UNKNOWN_DEPENDENCY`,
+`E_CYCLE`, `E_DEPENDENCY_UNMET`, `E_DEPENDENT_UNMET`, `E_BUSY`,
+`E_HAS_DEPENDENTS`, `E_OPEN_TASKS`, `E_REVISION`, `E_STALE`. Every refusal
+starts `{tool}: {CODE} ` — a host can match `/^task\.update: E_[A-Z_]+ /` — and
+says that nothing was written, except after the one migration, which may itself
+have created `plan.json` in the same call; the refusal says that instead of
+denying it.
 
 ## Background tasks
 
@@ -530,9 +653,18 @@ or the home directory. Run all of it with:
 node --test tests/
 ```
 
+`node --test` with no arguments discovers the same files, and is the form to use
+where a directory argument is not accepted (Node 24 on Windows treats `tests/`
+as a module name and fails). A suite that fails on `EPERM` for a symlink or on a
+`0644`/`0600` mode is a platform finding, not a regression: those tests need
+POSIX semantics, and the plan tests avoid both so they run anywhere.
+
 The suite is the regression net for the containment, dangling-symlink, `move`
 parent, binary-write, `stat` loop, `mkdir` symlink and reporting fixes described
-above; each file names the behaviour it pins.
+above; each file names the behaviour it pins. `tests/plan.test.js` and
+`tests/plan-migration.test.js` pin the plan patches, the revision guard, the
+rendering and the migration, and `tests/plan-schema.test.js` pins the schemas a
+model sees against the constants exported by `lib/plan.js`.
 
 ## License
 

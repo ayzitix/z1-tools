@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "id": "com.z1.tools",
-  "version": "0.1.9",
+  "version": "0.2.0",
   "title": "z1 tools",
-  "description": "Filesystem, shell, git and todo tools for z1 workers",
+  "description": "Filesystem, shell, git and plan tools for z1 workers",
   "author": "z1",
   "license": "MIT",
   "engines": {

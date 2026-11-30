@@ -11,8 +11,9 @@
  * workspace-relative path whenever the target is inside the workspace.
  *
  * Mutations are written atomically where the platform allows it: `write`,
- * `edit`, `apply_patch` and `todo.write` prepare a sibling temp file and rename
- * it into place, so a failure leaves the old bytes. `write` additionally
+ * `edit`, `apply_patch`, `plan.write`, `task.update` and `task.remove` prepare a
+ * sibling temp file and rename it into place, so a failure leaves the old bytes.
+ * `write` additionally
  * refuses to replace a file this process has not read and that has not changed
  * since; a hardlinked target is renamed like any other file, which breaks its
  * other links (they keep the old bytes) and is reported as `broke N hard
@@ -20,6 +21,13 @@
  * U+FFFD anywhere is binary: `read`/`edit`/`write`/`apply_patch` refuse it and
  * never re-encode it. `edit` also accepts Claude Code's
  * `old_string`/`new_string` aliases.
+ *
+ * The plan is one document, `.z1/plan.json`, and one owner: `plan.read`,
+ * `plan.write`, `task.update` and `task.remove` patch it a task at a time and
+ * never accept it whole, so a status cannot be rewritten by resending a list.
+ * `todo.write` and `todo.read` are retired: they answer `E_RETIRED` with the
+ * replacement, because a resumed transcript still contains calls to them. See
+ * `lib/plan.js` for the document, the migration and the guarantees.
  *
  * v1 asks for no approvals. The manifest's capability grant is the only
  * boundary: `fs /**`, `process ["*"]`, and optional `net`. Do not point this
@@ -31,8 +39,9 @@
 import { readArgs } from './lib/args.js'
 import { editTool, mkdirTool, moveTool, readTool, statTool, writeTool } from './lib/fs.js'
 import { gitDiff, gitLog, gitStatus } from './lib/git.js'
-import { systemInfo, todoRead, todoWrite } from './lib/meta.js'
+import { systemInfo } from './lib/meta.js'
 import { applyPatch } from './lib/patch.js'
+import { planRead, planWrite, taskRemove, taskUpdate } from './lib/plan.js'
 import { globTool, grepTool, listTool, treeTool } from './lib/search.js'
 import {
   killTool as processKillTool,
@@ -46,7 +55,7 @@ const PATH_DESCRIPTION =
   'Path inside the workspace: relative paths resolve there, absolute paths must land inside it.'
 
 /** Every tool this service exposes, in a stable order. */
-const TOOL_SCHEMAS = [
+export const TOOL_SCHEMAS = [
   {
     name: 'read',
     description:
@@ -469,44 +478,162 @@ const TOOL_SCHEMAS = [
     parameters: { type: 'object', additionalProperties: false, required: [], properties: {} },
   },
   {
-    name: 'todo.write',
+    name: 'plan.read',
     description:
-      'Replace the workspace todo list at `.z1/todos.json` atomically (mode 0600) and report the new count. Statuses: pending, in_progress, done; capped at 500 items and 2000 characters per item.',
+      'Read the workspace plan (`.z1/plan.json`) as text: the goal, `revision N · K tasks: d done, i in_progress, p pending, b blocked, c cancelled`, one line per task in file order (`[~] id · title · ← dependencies · owner`), then `unblocked:` and `blocked:`. A missing plan reads `no plan (.z1/plan.json)` and creates nothing; a legacy `.z1/todos.json` is imported once on the first touch (never modified, never deleted) and its `!` notes are appended. Takes no arguments; the only write it can cause is that one migration.',
+    parameters: { type: 'object', additionalProperties: false, required: [], properties: {} },
+  },
+  {
+    name: 'plan.write',
+    description:
+      'Create the plan (`.z1/plan.json`, mode 0600, atomic) or patch its header: `goal` replaces the goal, `tasks` are appended in order, `reset: true` drops every task once all of them are done or cancelled. It never changes or removes an existing task — use `task.update` — and it never accepts the whole document, so a status cannot be rewritten by resending a list. A new task may start `pending` or `in_progress`, never `done`/`blocked`/`cancelled`, and ids are generated from the title when omitted. One write moves `revision` by exactly one: pass the `revision` you read, or a file another writer changed is refused (E_STALE) with nothing written. Every writer holds `.z1/plan.lock` across its read-validate-write, so two calls can never both land: the loser answers E_REVISION (a revision moved) or E_BUSY (the lock stayed taken for 3 s) and no update is lost. Caps: 200 tasks in the file, 50 new tasks per call, 500-character titles, 2000-character notes, 240-character goal, 32 dependencies, and a 262144-byte file — a write that would exceed it is refused with E_TOO_BIG before anything is renamed, so the previous plan survives; trim notes or titles, or finish the open tasks and reset.',
     parameters: {
       type: 'object',
       additionalProperties: false,
-      required: ['items'],
+      required: [],
       properties: {
-        items: {
+        goal: {
+          type: 'string',
+          maxLength: 240,
+          description: 'Replaces the plan goal: one line, at most 240 characters. Omit to leave it as it is.',
+        },
+        tasks: {
           type: 'array',
-          maxItems: 500,
-          description: 'The whole list, in order.',
+          minItems: 1,
+          maxItems: 50,
+          description:
+            'Tasks to append after the existing ones, in this order (at most 50 per call; the file holds at most 200).',
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['text'],
+            required: ['title'],
             properties: {
-              text: { type: 'string', maxLength: 2000, description: 'What to do.' },
+              id: {
+                type: 'string',
+                pattern: '^[a-z][a-z0-9-]{0,47}$',
+                description: 'Id to reuse, `^[a-z][a-z0-9-]{0,47}$`; generated from the title when omitted.',
+              },
+              title: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 500,
+                description: 'What the step is, one line: at most 500 characters, always ending in a check you can run.',
+              },
               status: {
                 type: 'string',
-                enum: ['pending', 'in_progress', 'done'],
-                description: 'Defaults to pending.',
+                enum: ['pending', 'in_progress'],
+                description:
+                  'A new task starts `pending` (default) or `in_progress`; `done`, `blocked` and `cancelled` are refused here — a status changes with `task.update`.',
+              },
+              dependsOn: {
+                type: 'array',
+                maxItems: 32,
+                uniqueItems: true,
+                items: { type: 'string', pattern: '^[a-z][a-z0-9-]{0,47}$' },
+                description:
+                  'Ids this task cannot start before; each must exist in the plan or in this same call. At most 32.',
+              },
+              owner: {
+                type: 'string',
+                pattern: '^[A-Za-z][A-Za-z0-9:_-]{0,63}$',
+                description: 'Who is on it: `main` (default) or `subagent:<name>`; `^[A-Za-z][A-Za-z0-9:_-]{0,63}$`.',
+              },
+              note: {
+                type: 'string',
+                maxLength: 2000,
+                description: 'A file path or a command, not prose; one line, at most 2000 characters.',
               },
             },
           },
+        },
+        reset: {
+          type: 'boolean',
+          description: 'Drop every task; every existing task must be `done` or `cancelled` first (otherwise E_OPEN_TASKS).',
+        },
+        revision: {
+          type: 'integer',
+          minimum: 1,
+          description: 'The `revision` this call was built from; omit to use the read/write guard of this process.',
         },
       },
     },
   },
   {
-    name: 'todo.read',
+    name: 'task.update',
     description:
-      'Read the todo list as one line per item (`[ ] 1. text`), with a count header and a note for every item that was skipped, clipped or had an unknown status. A missing or empty file reads as no todos; capped at 500 items or 64 KiB.',
-    parameters: { type: 'object', additionalProperties: false, required: [], properties: {} },
+      'Patch exactly one task of the plan by `id`: `status`, `title`, `note`, `owner` or the whole `dependsOn` list. Its `updatedAt` moves, every other task keeps its bytes. `in_progress` and `done` need every dependency `done` or `cancelled` (finish it, or set the task `blocked`); a second `in_progress` is refused with E_BUSY, a `dependsOn` that closes a cycle with E_CYCLE, and re-sending the value a task already holds answers `no change` without a write. A change that would leave a `done` or `in_progress` dependent with an unmet dependency — reverting a finished task to `pending` under one, say — is refused with E_DEPENDENT_UNMET naming that dependent. One write moves `revision` by exactly one, under `.z1/plan.lock`, so a concurrent writer answers E_REVISION or E_BUSY instead of losing an update; a file over the 262144-byte cap is refused with E_TOO_BIG before the rename.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: {
+        id: {
+          type: 'string',
+          pattern: '^[a-z][a-z0-9-]{0,47}$',
+          description: 'The task to patch, `^[a-z][a-z0-9-]{0,47}$`.',
+        },
+        status: {
+          type: 'string',
+          enum: ['pending', 'in_progress', 'done', 'blocked', 'cancelled'],
+          description: 'The new status; at most one task is `in_progress` in the whole plan.',
+        },
+        title: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 500,
+          description: 'Replaces the title; one line, at most 500 characters.',
+        },
+        note: {
+          type: ['string', 'null'],
+          maxLength: 2000,
+          description: 'Replaces the note; `null` clears it; one line, at most 2000 characters.',
+        },
+        owner: {
+          type: 'string',
+          pattern: '^[A-Za-z][A-Za-z0-9:_-]{0,63}$',
+          description: 'Replaces the owner: `main` or `subagent:<name>`.',
+        },
+        dependsOn: {
+          type: 'array',
+          maxItems: 32,
+          uniqueItems: true,
+          items: { type: 'string', pattern: '^[a-z][a-z0-9-]{0,47}$' },
+          description: 'Replaces the whole edge list of this task; at most 32 unique ids that exist in the plan.',
+        },
+        revision: {
+          type: 'integer',
+          minimum: 1,
+          description: 'The `revision` this call was built from; omit to use the read/write guard of this process.',
+        },
+      },
+    },
+  },
+  {
+    name: 'task.remove',
+    description:
+      'Drop one task by `id`. A task another task depends on is refused with E_HAS_DEPENDENTS naming the dependents, so no edge ever dangles: change those edges first. Removal is for a task that should never have existed — a task that will not be done is `cancelled`, because the plan is also a record of decisions. One write moves `revision` by exactly one, under `.z1/plan.lock`: a concurrent writer answers E_REVISION or E_BUSY, and a document over the 262144-byte cap is refused with E_TOO_BIG, so no update is lost.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: {
+        id: {
+          type: 'string',
+          pattern: '^[a-z][a-z0-9-]{0,47}$',
+          description: 'The task to drop, `^[a-z][a-z0-9-]{0,47}$`.',
+        },
+        revision: {
+          type: 'integer',
+          minimum: 1,
+          description: 'The `revision` this call was built from; omit to use the read/write guard of this process.',
+        },
+      },
+    },
   },
 ]
 
-const HANDLERS = {
+/** The handler behind every advertised name; one entry per `TOOL_SCHEMAS` name. */
+export const HANDLERS = {
   read: readTool,
   write: writeTool,
   edit: editTool,
@@ -527,8 +654,24 @@ const HANDLERS = {
   'git.diff': gitDiff,
   'git.log': gitLog,
   'system.info': (ctx) => systemInfo(ctx),
-  'todo.write': todoWrite,
-  'todo.read': (ctx) => todoRead(ctx),
+  'plan.read': planRead,
+  'plan.write': planWrite,
+  'task.update': taskUpdate,
+  'task.remove': taskRemove,
+}
+
+/**
+ * Names this module still answers but no longer advertises.
+ *
+ * They are not `unknown tool`: a resumed transcript contains calls to them, and
+ * a bare unknown-name error leaves the model nothing to do next. Each answer
+ * names the tool that replaced it and what happened to the old file.
+ */
+export const RETIRED_TOOLS = {
+  'todo.write':
+    'todo.write: E_RETIRED todo.write is retired; use plan.write (goal, tasks) and task.update (one task). ' +
+    '.z1/todos.json was migrated into .z1/plan.json.',
+  'todo.read': 'todo.read: E_RETIRED todo.read is retired; call plan.read.',
 }
 
 export const services = {
@@ -538,13 +681,17 @@ export const services = {
       return TOOL_SCHEMAS
     },
 
-    /** Run one tool by name. Unknown names and bad arguments throw. */
+    /** Run one tool by name. Unknown names, retired names and bad arguments throw. */
     async call(name, args) {
       if (typeof name !== 'string' || name.length === 0) {
         throw new Error('tool name must be a non-empty string')
       }
       const handler = HANDLERS[name]
-      if (handler === undefined) throw new Error(`unknown tool "${name}"`)
+      if (handler === undefined) {
+        const retired = RETIRED_TOOLS[name]
+        if (retired !== undefined) throw new Error(retired)
+        throw new Error(`unknown tool "${name}"`)
+      }
       return await handler(ctx, readArgs(args, name))
     },
   }),
