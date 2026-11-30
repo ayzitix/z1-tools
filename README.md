@@ -14,7 +14,7 @@ decides how far it can reach.
 
 ## Repository and install
 
-Current version: **0.2.0** (`manifest.json`, id `com.z1.tools`).
+Current version: **0.4.0** (`manifest.json`, id `com.z1.tools`).
 
 ```sh
 git clone https://github.com/ayzitix/z1-tools ~/Projects/z1-tools
@@ -41,10 +41,11 @@ just an example; pass your own store if you use one.
 > and every executable. Narrow it in `manifest.json` if you only need a corner
 > of the disk (see [Approve](#2-approve)).
 
-Every tool takes a JSON object and returns **text**. There is no binary
-transfer: no blob upload, no base64 payloads, no file attachments. Binary and
-non-UTF-8 files are refused or skipped rather than smuggled through a text
-channel, and a command whose output is not text is reported as
+Every tool takes a JSON object and returns **text**. No result carries binary:
+a picture is handed to the host's artifact store by path and answered with one
+text row, so no tool result, transcript entry or prompt ever holds the bytes.
+Binary and non-UTF-8 files are refused or skipped rather than smuggled through
+a text channel, and a command whose output is not text is reported as
 `(binary output, N bytes)`.
 
 ## Tools
@@ -62,6 +63,7 @@ channel, and a command whose output is not text is reported as
 | `stat` | `{ path }` | `type size mtime [mode] [nlink=N] path [-> target] [(dangling\|loop\|unresolvable: CODE)]` |
 | `mkdir` | `{ path, mode?, recursive? }` | `created <path>[ with mode 0755]` (the real mode after umask) or `exists <path> (directory)` |
 | `move` | `{ from, to, overwrite? }` | `moved <from> -> <to>[ (copied across devices)][, replaced the previous entry]` |
+| `image.read` | `{ path \| data, name?, mime? }` | `{ image, text }`; `text` is `image · <name> · <mime> · <w>×<h> · <size>[ · extension says .png]` |
 | `shell` | `{ command, args?, cwd?, timeoutMs?, stdin?, env?, maxOutputBytes? }` | `exit <code>` / `killed <signal> (…)`, then stdout/stderr |
 | `background.start` | `{ command, args?, cwd?, env? }` | `started <id> — running (pid N)` and the next call to make |
 | `background.output` | `{ id, cursor?, limit? }` | status, byte cursor range, `---`, output text |
@@ -71,7 +73,7 @@ channel, and a command whose output is not text is reported as
 | `git.diff` | `{ path?, mode?, staged?, ref?, untracked?, maxBytes? }` | stat (the default), patch, numstat or name-status, plus an untracked section |
 | `git.log` | `{ path?, maxCount?, ref?, author?, since?, merges?, maxBytes? }` | `hash  ISO date  author  subject`, newest first (`limit` is an alias of `maxCount`) |
 | `system.info` | `{}` | six lines: os, node, shell (base name and dialect, e.g. `zsh (POSIX)`), now, workspace, git |
-| `plan.read` | `{}` | the plan as text: `plan: <goal>`, `revision N · K tasks: …`, one `[~] id · title · ← deps · owner` line per task, then `unblocked:` and `blocked:` |
+| `plan.read` | `{}` | the plan as text: `plan: <goal>`, `revision N · K tasks: …`, one `[~] id · title · ← deps · owner · note: <note>` line per task, then `unblocked:` and `blocked:` |
 | `plan.write` | `{ goal?, tasks?, reset?, revision? }` | `plan: wrote .z1/plan.json · revision N · K tasks (added A[, goal set])`, `plan: reset .z1/plan.json · revision N · K tasks (dropped D finished)` or `plan: no change (revision N)` |
 | `task.update` | `{ id, status?, title?, note?, owner?, dependsOn?, revision? }` | `task: <id> → <status> · revision N[ · unblocked now: …]` or `task: <id> → <status> · no change (revision N)` |
 | `task.remove` | `{ id, revision? }` | `task: dropped <id> · revision N · K tasks left` |
@@ -96,8 +98,16 @@ tool fails instead of comparing against the lexical string (a workspace that is
 itself a symlink would otherwise reject every valid path or trust an invalid
 one). A target that does not exist yet is judged by the real path of its nearest
 existing parent, so `..` escapes, absolute paths outside and symlinks pointing
-outside all fail with `path escapes workspace: <path>`. A **dangling** symlink
-is resolved component by component, so a target such as `hop/../target` is
+outside all fail with `path escapes workspace: <path>`. Three Windows spellings
+are refused before that check, because `path.resolve` would give each a meaning
+the workspace cannot have; each refusal quotes the argument as it was typed and
+names a form that works: a drive-relative name (`C:probe-relative.txt`, and
+`a:b.txt`, where a leading drive letter means that drive's current directory),
+a UNC path (`\\server\share\x.txt`, which cannot be resolved here at all), and a
+device or volume path (`\\?\Volume{…}`). A `\\?\C:\…` prefix is stripped
+instead, so an extended-length path inside the workspace resolves like any
+other. A **dangling** symlink is resolved component by component, so a target
+such as `hop/../target` is
 judged the way the kernel would resolve it (enter `hop`, then `..`) rather than
 by a lexical `path.resolve` that cancels `hop` away; a dangling link is inside
 only when the path its target would have is inside. Every walk asserts its base
@@ -286,7 +296,10 @@ of half-rendering it: a task the tools cannot patch is a task that lies.
 Every writer holds `.z1/plan.lock` (created exclusively, retried every 25 ms for
 at most 3 s, broken only when it is already 20 s old) across its whole
 read-validate-write, so two sessions cannot both pass the revision guard: the
-loser answers `E_REVISION` or `E_BUSY` and no update is lost.
+loser answers `E_REVISION` or `E_BUSY` and no update is lost. The migration is
+a writer too, even when `plan.read` starts it: it takes the same lock, reads the
+plan again inside it, and a plan a writer committed in the meantime wins instead
+of being overwritten with `revision 1`.
 
 No tool accepts the document, so a status can never be rewritten by resending a
 list:
@@ -322,7 +335,12 @@ it is `done` or `cancelled`; `in_progress` and `done` require every dependency
 satisfied (`E_DEPENDENCY_UNMET` names them, and the escape hatch is `blocked`,
 never a bypass flag); a `dependsOn` that would close a cycle answers
 `E_CYCLE "a" → "b" → "a"; nothing was written. Remove one of these dependsOn edges.`
-and a second `in_progress` answers `E_BUSY`.
+
+Starting a task while another is already `in_progress` answers `E_BUSY`. The
+refusal belongs to the transition, not to the status field: a file that already
+holds two `in_progress` tasks (hand-edited, or migrated) still accepts a
+`title`, `note` or `owner` patch on either of them, so recording progress on the
+task being worked on is never blocked by the other one.
 
 `plan.read` returns the plan as text — one glyph line per task in file order
 (`[ ]` pending, `[~]` in_progress, `[x]` done, `[!]` blocked, `[-]` cancelled)
@@ -332,20 +350,23 @@ under `revision N · K tasks: …` with the five counts in a fixed order, then
 ```
 plan: Ship item 1: tasks and a plan the agent owns
 revision 3 · 5 tasks: 1 done, 1 in_progress, 2 pending, 1 blocked, 0 cancelled
-[x] read-meta-js · Read z1-tools/lib/meta.js · main
-[~] write-plan-tools · Add plan.read, plan.write and task.update · ← read-meta-js · main
-[ ] tests · Unit tests for the plan tools · ← write-plan-tools · main
+[x] read-meta-js · Read z1-tools/lib/meta.js · main · note: z1-tools/lib/meta.js
+[~] write-plan-tools · Add plan.read, plan.write and task.update · ← read-meta-js · main · note: z1-tools/lib/plan.js
+[ ] tests · Unit tests for the plan tools · ← write-plan-tools · main · note: node --test "tests/plan*.test.js"
 [ ] docs · Document the plan tools · main
-[!] live-run · One live model run through z1 · ← tests · main
+[!] live-run · One live model run through z1 · ← tests · main · note: z1 run graph.json
 unblocked: docs
 blocked: tests ← write-plan-tools (in_progress)
 ```
 
 A `[!]` task is not repeated in the `blocked:` line: it states its own reason in
-its note. A missing plan reads `no plan (.z1/plan.json)` and creates nothing.
-The answer is capped at 64 KiB with `… (truncated: tasks 1-N of M; output capped
-at 64 KiB)`, and every value that reaches it is escaped like every other tool
-result, so a hand-edited plan cannot drive a terminal.
+its note. A note is part of its row, one line, cut only when printing it whole
+would break the 64 KiB cap and stated when it is (`… (note clipped: N of M
+characters)`), so a note stays readable instead of write-only. A missing plan
+reads `no plan (.z1/plan.json)` and creates nothing. The answer is capped at
+64 KiB with `… (truncated: tasks 1-N of M; output capped at 64 KiB)`, and every
+value that reaches it is escaped like every other tool result, so a hand-edited
+plan cannot drive a terminal.
 
 `.z1/todos.json` is migrated once, eagerly and never destructively: the first
 plan call on a workspace that has the old file and no plan imports one task per
@@ -363,9 +384,16 @@ without re-importing anything.
 `unknown tool`, because a resumed transcript still contains calls to them:
 
 ```
-todo.write: E_RETIRED todo.write is retired; use plan.write (goal, tasks) and task.update (one task). .z1/todos.json was migrated into .z1/plan.json.
 todo.read: E_RETIRED todo.read is retired; call plan.read.
 ```
+
+`todo.write` cannot be a constant: whether a migration happened is a fact about
+two files, so it checks them and answers from what is there — `There is no
+.z1/todos.json and no .z1/plan.json in this workspace; call plan.write to create
+the plan.` in an empty workspace, `.z1/todos.json is on disk; the next plan.read
+or plan.write imports it and reports any item it could not read.` while the
+legacy list is still there, and a sentence naming the plan that exists
+otherwise. A resumed transcript is never told an import happened that did not.
 
 Error codes: `E_ARG`, `E_PATH`, `E_IO`, `E_TOO_BIG`, `E_CORRUPT`, `E_VERSION`,
 `E_NO_PLAN`, `E_DUPLICATE_ID`, `E_UNKNOWN_ID`, `E_UNKNOWN_DEPENDENCY`,
@@ -445,8 +473,9 @@ applies, and the paths the line would have pruned are visibly not pruned.
 `.gitignore` is honoured from the repository root (the nearest ancestor with a
 `.git` entry) down to the search root, and from every directory visited
 (directory patterns, `!` negation and `**` included), so a search of `src/`
-still skips a root `dist/` or `*.log`. `.git`, `node_modules` and `.z1/out` are
-always pruned, as is a marked `z1/` session store and each symlink alias of it.
+still skips a root `dist/` or `*.log`. `.git`, `node_modules`, `.z1/out`,
+`.z1/lsp` and `.z1/bg` are always pruned, as is a marked `z1/` session store
+and each symlink alias of it.
 `glob` and `grep` skip those silently and report the shared walk counters;
 `list` and `tree` show the entry once as `(ignored)` (the session store as
 `(z1 state, ignored)`) and never descend. `includeIgnored: true` on any of the
@@ -523,7 +552,18 @@ characters of content. The whole answer is capped at 64 KiB.
   never implied. A directory is never merged into an existing one. The parent is
   re-resolved and its `dev:ino` verified by the helper immediately before the
   rename, so a parent swapped for a symlink after the first check is refused.
-- `shell`: 30 s by default, 300 s maximum; argv only, never a shell string.
+- `image.read`: PNG, JPEG, GIF or WebP, decided by the first bytes and never by
+  the extension; 4 MiB, 16384 pixels per side and 50 megapixels, each checked
+  against the header before anything is stored, and a header that claims more
+  pixels than its own byte count could hold is refused too. Metadata is removed
+  on the way in — EXIF (so no GPS position or camera serial), IPTC, XMP,
+  comments and timestamps — and the digest, the row and the provider all see
+  the stripped bytes. GIF has no standard place for that data and is stored
+  unchanged. `mime` is optional and only ever confirms the sniff: bytes that
+  disagree with it are refused rather than relabelled.
+- `shell`: 30 s by default, 240 s maximum (the host's own call timer is 300 s,
+  so a longer deadline could never report the kill it caused); argv only, never
+  a shell string.
   `maxOutputBytes` is 1–5 242 880 and defaults to 1 MiB. `stdin` is written once
   and then closed (stdin is closed when omitted, so a prompt sees EOF instead of
   hanging), and `env` merges over the inherited allowlist rather than replacing

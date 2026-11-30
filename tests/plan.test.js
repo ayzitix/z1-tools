@@ -449,12 +449,42 @@ test('todo.write and todo.read answer E_RETIRED and name what replaced them', as
     const write = await rejection(service.call('todo.write', { items: [{ text: 'x' }] }))
     assert.match(write.message, /^todo\.write: E_RETIRED todo\.write is retired; /u)
     assert.match(write.message, /use plan\.write \(goal, tasks\) and task\.update \(one task\)/u)
-    assert.match(write.message, /\.z1\/todos\.json was migrated into \.z1\/plan\.json/u)
+    // The answer is checked against the workspace, not pasted from a constant:
+    // there is no legacy list here, so it must not claim a migration happened.
+    assert.doesNotMatch(write.message, /was migrated into/u)
+    assert.match(
+      write.message,
+      /\.z1\/todos\.json and no \.z1\/plan\.json in this workspace; call plan\.write to create the plan\.$/u,
+    )
 
     const read = await rejection(service.call('todo.read', {}))
     assert.match(read.message, /^todo\.read: E_RETIRED todo\.read is retired; call plan\.read\.$/u)
 
     assert.equal(await exists(planFile(workspace)), false)
+  })
+})
+
+test('the retired todo.write names the file it found, and process.output a fresh cursor', async () => {
+  await withWorkspace(async (workspace, ctx) => {
+    await writeFile(workspace, '.z1/todos.json', `${JSON.stringify({ items: [] })}
+`)
+    const withLegacy = await rejection(services.tools(ctx).call('todo.write', {}))
+    assert.match(withLegacy.message, /\.z1\/todos\.json is on disk; the next plan\.read or plan\.write imports it/u)
+    assert.doesNotMatch(withLegacy.message, /was migrated into/u)
+
+    await planWrite(ctx, { goal: 'Ship it' })
+    const withPlan = await rejection(services.tools(ctx).call('todo.write', {}))
+    assert.match(
+      withPlan.message,
+      /\.z1\/todos\.json is on disk and \.z1\/plan\.json exists; a legacy list is imported only while there is no plan, so nothing is imported now\./u,
+    )
+
+    // `process.output` counted characters; handing that number back as a byte
+    // cursor is the one thing the replaced message must not invite.
+    const retired = await rejection(services.tools(ctx).call('process.output', {}))
+    assert.doesNotMatch(retired.message, /same cursor/u)
+    assert.match(retired.message, /byte offset/u)
+    assert.match(retired.message, /no cursor to read from byte 0/u)
   })
 })
 

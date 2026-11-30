@@ -28,11 +28,14 @@ import {
 } from '../lib/plan.js'
 
 const names = TOOL_SCHEMAS.map((schema) => schema.name)
+/** The context a retired answer may look at; only `todo.write` reads a file. */
+const retiredContext = () =>
+  services.tools({ workspace: process.cwd(), fs: { async stat() { return null } }, process: {}, log: {} })
 const schemaFor = (name) => TOOL_SCHEMAS.find((schema) => schema.name === name)
 const properties = (name) => schemaFor(name).parameters.properties
 
 // 29. One handler per advertised name, one schema per handler.
-test('every advertised tool has a handler and every handler is advertised', () => {
+test('every advertised tool has a handler and every handler is advertised', async () => {
   assert.equal(new Set(names).size, names.length, 'a tool name is advertised twice')
   for (const name of names) {
     assert.equal(typeof HANDLERS[name], 'function', `${name} has no handler`)
@@ -43,11 +46,19 @@ test('every advertised tool has a handler and every handler is advertised', () =
   for (const name of Object.keys(RETIRED_TOOLS)) {
     assert.equal(names.includes(name), false, `${name} is retired but still advertised`)
     assert.equal(HANDLERS[name], undefined, `${name} is retired but still handled`)
-    assert.match(RETIRED_TOOLS[name], new RegExp(`^${name.replace('.', '\\.')}: E_RETIRED `, 'u'))
+    // A retired answer is a string, or a function of the workspace when what
+    // it says about `.z1` cannot be stated without looking (see `todo.write`).
+    const retired = RETIRED_TOOLS[name]
+    assert.ok(
+      typeof retired === 'string' || typeof retired === 'function',
+      `${name} has no retired answer`,
+    )
+    const answer = typeof retired === 'function' ? await retired(retiredContext()) : retired
+    assert.match(answer, new RegExp(`^${name.replace('.', '\\.')}: E_RETIRED `, 'u'))
   }
 })
 
-test('every schema is a well-formed tool description', () => {
+test('every schema is a well-formed tool description', async () => {
   for (const schema of TOOL_SCHEMAS) {
     assert.equal(typeof schema.name, 'string', 'a schema has no name')
     assert.equal(typeof schema.description, 'string')
@@ -94,6 +105,9 @@ test('the plan schemas carry the caps the tools enforce', () => {
   assert.equal(write.tasks.maxItems, MAX_NEW_TASKS_PER_CALL)
   assert.equal(write.tasks.items.properties.title.maxLength, MAX_TASK_TITLE)
   assert.equal(write.tasks.items.properties.note.maxLength, MAX_TASK_NOTE)
+  // `null` is how a note is cleared on both sides: `task.update` said so while
+  // `plan.write` published `string` only and stored the null anyway.
+  assert.deepEqual(write.tasks.items.properties.note.type, ['string', 'null'])
   assert.equal(write.tasks.items.properties.owner.pattern, OWNER_PATTERN.source)
   assert.equal(write.tasks.items.properties.dependsOn.maxItems, MAX_DEPENDS_ON)
   assert.equal(write.tasks.items.properties.id.pattern, TASK_ID_PATTERN.source)

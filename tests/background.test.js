@@ -57,8 +57,11 @@ test('the four names are advertised where process.* used to be, and process.* is
     // retirement line instead of silently forwarding the call.
     assert.equal(HANDLERS[name], undefined)
   }
-  // The retired line names the replacement call, which is the whole point.
-  assert.match(RETIRED_TOOLS['process.output'], /Call background\.output\.$/)
+  // The retired line names the replacement call, which is the whole point, and
+  // the byte cursor it must not be handed a character offset for.
+  assert.match(RETIRED_TOOLS['process.output'], /Call background\.output with no cursor/u)
+  assert.match(RETIRED_TOOLS['process.output'], /byte offset/u)
+  assert.doesNotMatch(RETIRED_TOOLS['process.output'], /same cursor/u)
   assert.match(RETIRED_TOOLS['process.kill'], /Call background\.stop\.$/)
 })
 

@@ -128,7 +128,38 @@ test('move names both ends, and shell declares opaque', () => {
   ])
   assert.deepEqual(toolMutations('mkdir', { path: 'src/new' }), [{ path: 'src/new', op: 'mkdir' }])
   assert.deepEqual(toolMutations('shell', { command: 'rm -rf src' }), [{ path: '', op: 'opaque' }])
-  assert.deepEqual(toolMutations('process.start', { command: 'node', args: [] }), [
+  assert.deepEqual(toolMutations('background.start', { command: 'node', args: [] }), [
     { path: '', op: 'opaque' },
   ])
+})
+
+test('a retired tool declares nothing, so its refusal consumes no checkpoint', () => {
+  // The checkpoint is taken before dispatch: a declaration here would allocate
+  // a number for a call whose only effect is `process.start: E_RETIRED …`.
+  for (const name of ['process.start', 'process.output', 'process.kill', 'process.list']) {
+    assert.deepEqual(toolMutations(name, { command: 'node', args: [] }), [], name)
+  }
+  // The live tool that really can keep changing files is still opaque.
+  assert.deepEqual(toolMutations('background.start', { command: 'node' }), [
+    { path: '', op: 'opaque' },
+  ])
+})
+
+test('the README states the version and the mutation table the module implements', async () => {
+  const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8')
+  const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'))
+
+  // A README that advertises a version the manifest does not is a lie a person
+  // cannot fix by reading the code: it is the number they will install.
+  assert.match(readme, new RegExp(`Current version: \\*\\*${manifest.version.replaceAll('.', '\\.')}\\*\\*`))
+
+  // One row of the table is the whole "retired declares nothing" claim, and
+  // `background.start` is the live tool a user will actually hit.
+  const opaque = readme.split('\n').filter((line) => line.includes("op: 'opaque'"))
+  assert.equal(opaque.length, 1, 'the table must have one opaque row')
+  assert.match(opaque[0], /`background\.start`/u)
+  assert.doesNotMatch(opaque[0], /process\./)
+  const retired = readme.split('\n').find((line) => line.includes('retired `todo.*` and `process.*`'))
+  assert.ok(retired !== undefined, 'the retired names are listed as declaring nothing')
+  assert.match(retired, /\[\]/u)
 })

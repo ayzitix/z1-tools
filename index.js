@@ -22,6 +22,10 @@
  * never re-encode it. `edit` also accepts Claude Code's
  * `old_string`/`new_string` aliases.
  *
+ * `image.read` does not read bytes itself: it decides what may be read, and the
+ * broker (`node-host`) opens the file and stores it by content hash, so this module
+ * never holds a picture. It is the only tool that can produce an image part.
+ *
  * `services.tools.mutations(name, args)` is the same module answering a second
  * question: which paths a call is about to change. It is pure — arguments only,
  * no I/O — because the host takes a checkpoint *before* dispatch, so a
@@ -44,13 +48,18 @@
  * @module com.z1.tools
  */
 
-import { readArgs } from './lib/args.js'
+import { join } from 'node:path'
+
+import { causeDetail, readArgs } from './lib/args.js'
+import { statEntry } from './lib/atomic.js'
 import { editTool, mkdirTool, moveTool, readTool, statTool, writeTool } from './lib/fs.js'
 import { gitDiff, gitLog, gitStatus } from './lib/git.js'
+import { imageReadTool } from './lib/image.js'
 import { systemInfo } from './lib/meta.js'
 import { applyPatch } from './lib/patch.js'
 import { toolMutations } from './lib/mutations.js'
-import { planRead, planWrite, taskRemove, taskUpdate } from './lib/plan.js'
+import { LEGACY_TODO_PATH, PLAN_PATH, planRead, planWrite, taskRemove, taskUpdate } from './lib/plan.js'
+import { resolvePath } from './lib/paths.js'
 import { globTool, grepTool, listTool, treeTool } from './lib/search.js'
 import {
   listTool as backgroundListTool,
@@ -149,7 +158,7 @@ export const TOOL_SCHEMAS = [
         includeIgnored: {
           type: 'boolean',
           description:
-            'Show ignored entries and noise directories too (default false). `.gitignore` is not consulted at all, so `node_modules`, `.git` and `.z1/out` are listed and descended; the marked z1 session store is still pruned and the caps still apply.',
+            'Show ignored entries and noise directories too (default false). `.gitignore` is not consulted at all, so `node_modules`, `.git`, `.z1/out`, `.z1/lsp` and `.z1/bg` are listed and descended; the marked z1 session store is still pruned and the caps still apply.',
         },
       },
     },
@@ -276,9 +285,42 @@ export const TOOL_SCHEMAS = [
     },
   },
   {
+    name: 'image.read',
+    description:
+      'Attach a raster image file to the conversation so you can see it. The bytes are sniffed (PNG, JPEG, GIF or WebP; the extension never decides), their metadata (EXIF and GPS included) is stripped before they are stored once by content hash, and the answer is `image · <name> · <mime> · <w>×<h> · <size>`. A text file named .png, an SVG, a PDF, a file over 4 MiB and an image declaring an impossible size are refused with the reason. A path outside the workspace asks for approval, and a run with no terminal is denied. A model that is not declared vision-capable refuses the turn instead of dropping the image.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      // `path` and `data` are alternatives; the tool validates which one was
+      // passed, so neither is `required` — the list is present and empty, which
+      // is not the same thing as absent.
+      required: [],
+      properties: {
+        path: {
+          type: 'string',
+          description:
+            PATH_DESCRIPTION + ' A relative path may not escape it (`..` is refused outright); an absolute path outside it asks the user once.',
+        },
+        data: {
+          type: 'string',
+          description:
+            'Base64 bytes to store instead of a path, for a caller that holds no file; requires `name` and cannot be combined with `path`.',
+        },
+        name: {
+          type: 'string',
+          description: 'Display name for `data`; the row prints it, and it is never sent to a provider.',
+        },
+        mime: {
+          type: 'string',
+          description: 'Optional declared type; refused when it disagrees with the bytes.',
+        },
+      },
+    },
+  },
+  {
     name: 'shell',
     description:
-      'Run one command as argv (never a shell string) and block until it exits, so use `background.start` for a server or watcher; it returns `exit <code>` or `killed <signal> (timeout after <ms> ms)`, then stdout and stderr in the order they were written. Exceeding `maxOutputBytes` does not kill the child: the excess is read and discarded, the real exit status is kept, and the output ends with `… output capped at N bytes`. Timeout defaults to 30 s (max 300 s).',
+      'Run one command as argv (never a shell string) and block until it exits, so use `background.start` for a server or watcher; it returns `exit <code>` or `killed <signal> (timeout after <ms> ms)`, then stdout and stderr in the order they were written. Exceeding `maxOutputBytes` does not kill the child: the excess is read and discarded, the real exit status is kept, and the output ends with `… output capped at N bytes`. Timeout defaults to 30 s; the maximum is 240 s because the host service call is itself capped at 300 s, and a deadline that close to it could never report the kill it caused.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -293,8 +335,9 @@ export const TOOL_SCHEMAS = [
         timeoutMs: {
           type: 'integer',
           minimum: 1,
-          maximum: 300000,
-          description: 'Defaults to 30000; the child is killed (process group) at the deadline.',
+          maximum: 240000,
+          description:
+            'Defaults to 30000; the child is killed (process group) at the deadline and the reply says so. At most 240000: the host service call is itself capped at 300 s, so a longer deadline would be reported as a host timeout instead of the kill this tool caused.',
         },
         stdin: {
           type: 'string',
@@ -492,7 +535,7 @@ export const TOOL_SCHEMAS = [
   {
     name: 'plan.read',
     description:
-      'Read the workspace plan (`.z1/plan.json`) as text: the goal, `revision N · K tasks: d done, i in_progress, p pending, b blocked, c cancelled`, one line per task in file order (`[~] id · title · ← dependencies · owner`), then `unblocked:` and `blocked:`. A missing plan reads `no plan (.z1/plan.json)` and creates nothing; a legacy `.z1/todos.json` is imported once on the first touch (never modified, never deleted) and its `!` notes are appended. Takes no arguments; the only write it can cause is that one migration.',
+      'Read the workspace plan (`.z1/plan.json`) as text: the goal, `revision N · K tasks: d done, i in_progress, p pending, b blocked, c cancelled`, one line per task in file order (`[~] id · title · ← dependencies · owner · note: <note>`), then `unblocked:` and `blocked:`. A note is printed on its task row, one line; it is cut only when printing it whole would break the 64 KiB answer and the row then says `… (note clipped: N of M characters)`. A missing plan reads `no plan (.z1/plan.json)` and creates nothing; a legacy `.z1/todos.json` is imported once on the first touch (never modified, never deleted) and its `!` notes are appended. The migration takes `.z1/plan.lock` like every other writer, so a concurrent write is answered with E_BUSY instead of being overwritten. Takes no arguments; the only write it can cause is that one migration.',
     parameters: { type: 'object', additionalProperties: false, required: [], properties: {} },
   },
   {
@@ -551,9 +594,10 @@ export const TOOL_SCHEMAS = [
                 description: 'Who is on it: `main` (default) or `subagent:<name>`; `^[A-Za-z][A-Za-z0-9:_-]{0,63}$`.',
               },
               note: {
-                type: 'string',
+                type: ['string', 'null'],
                 maxLength: 2000,
-                description: 'A file path or a command, not prose; one line, at most 2000 characters.',
+                description:
+                  'A file path or a command, not prose; one line, at most 2000 characters. `null` means the task has no note.',
               },
             },
           },
@@ -573,7 +617,7 @@ export const TOOL_SCHEMAS = [
   {
     name: 'task.update',
     description:
-      'Patch exactly one task of the plan by `id`: `status`, `title`, `note`, `owner` or the whole `dependsOn` list. Its `updatedAt` moves, every other task keeps its bytes. `in_progress` and `done` need every dependency `done` or `cancelled` (finish it, or set the task `blocked`); a second `in_progress` is refused with E_BUSY, a `dependsOn` that closes a cycle with E_CYCLE, and re-sending the value a task already holds answers `no change` without a write. A change that would leave a `done` or `in_progress` dependent with an unmet dependency — reverting a finished task to `pending` under one, say — is refused with E_DEPENDENT_UNMET naming that dependent. One write moves `revision` by exactly one, under `.z1/plan.lock`, so a concurrent writer answers E_REVISION or E_BUSY instead of losing an update; a file over the 262144-byte cap is refused with E_TOO_BIG before the rename.',
+      'Patch exactly one task of the plan by `id`: `status`, `title`, `note`, `owner` or the whole `dependsOn` list. Its `updatedAt` moves, every other task keeps its bytes. `in_progress` and `done` need every dependency `done` or `cancelled` (finish it, or set the task `blocked`); starting a task while another is `in_progress` is refused with E_BUSY (a note, title or owner patch on the running task is not a start and is accepted), a `dependsOn` that closes a cycle with E_CYCLE, and re-sending the value a task already holds answers `no change` without a write. A change that would leave a `done` or `in_progress` dependent with an unmet dependency — reverting a finished task to `pending` under one, say — is refused with E_DEPENDENT_UNMET naming that dependent. One write moves `revision` by exactly one, under `.z1/plan.lock`, so a concurrent writer answers E_REVISION or E_BUSY instead of losing an update; a file over the 262144-byte cap is refused with E_TOO_BIG before the rename.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -657,6 +701,7 @@ export const HANDLERS = {
   stat: statTool,
   mkdir: mkdirTool,
   move: moveTool,
+  'image.read': imageReadTool,
   shell: shellTool,
   'background.start': backgroundStartTool,
   'background.output': backgroundOutputTool,
@@ -673,16 +718,55 @@ export const HANDLERS = {
 }
 
 /**
+ * The `todo.write` answer, checked against the filesystem first.
+ *
+ * The sentence this replaces was a constant: it told every caller that
+ * `.z1/todos.json` "was migrated into .z1/plan.json", which was false in a
+ * workspace that never had a todo list (and `plan.read` then answered `no
+ * plan`). A migration is decided by two files, so the answer looks at them.
+ */
+async function retiredTodoWrite(ctx) {
+  const head =
+    'todo.write: E_RETIRED todo.write is retired; use plan.write (goal, tasks) and ' +
+    'task.update (one task). '
+  try {
+    const state = await resolvePath(ctx, '.z1', 'todo.write path')
+    const legacy = await statEntry(ctx, join(state, 'todos.json'), LEGACY_TODO_PATH)
+    const plan = await statEntry(ctx, join(state, 'plan.json'), PLAN_PATH)
+    const hasLegacy = legacy !== null && legacy.type === 'file'
+    const hasPlan = plan !== null && plan.type === 'file'
+    if (hasLegacy && hasPlan) {
+      return (
+        head +
+        `${LEGACY_TODO_PATH} is on disk and ${PLAN_PATH} exists; a legacy list is imported only ` +
+        'while there is no plan, so nothing is imported now. Call plan.read for the plan.'
+      )
+    }
+    if (hasLegacy) {
+      return (
+        head +
+        `${LEGACY_TODO_PATH} is on disk; the next plan.read or plan.write imports it and reports ` +
+        'any item it could not read.'
+      )
+    }
+    if (hasPlan) return `${head}There is no ${LEGACY_TODO_PATH}; ${PLAN_PATH} exists. Call plan.read for it.`
+    return `${head}There is no ${LEGACY_TODO_PATH} and no ${PLAN_PATH} in this workspace; call plan.write to create the plan.`
+  } catch (error) {
+    return `${head}The plan files could not be checked (${causeDetail(error)}); call plan.read.`
+  }
+}
+
+/**
  * Names this module still answers but no longer advertises.
  *
  * They are not `unknown tool`: a resumed transcript contains calls to them, and
  * a bare unknown-name error leaves the model nothing to do next. Each answer
- * names the tool that replaced it and what happened to the old file.
+ * names the tool that replaced it and what happened to the old file; one that
+ * cannot be stated without looking at the workspace is a function of `ctx` and
+ * is awaited before it is thrown.
  */
 export const RETIRED_TOOLS = {
-  'todo.write':
-    'todo.write: E_RETIRED todo.write is retired; use plan.write (goal, tasks) and task.update (one task). ' +
-    '.z1/todos.json was migrated into .z1/plan.json.',
+  'todo.write': retiredTodoWrite,
   'todo.read': 'todo.read: E_RETIRED todo.read is retired; call plan.read.',
   // A tool rename is a breaking change to a saved prompt, and a resumed
   // transcript still contains these calls. Not silently forwarded: the cursor
@@ -691,7 +775,7 @@ export const RETIRED_TOOLS = {
   'process.start':
     'process.start: E_RETIRED process.start is now background.start; same arguments, same id. Call background.start.',
   'process.output':
-    'process.output: E_RETIRED process.output is now background.output; same cursor, now counted in bytes. Call background.output.',
+    'process.output: E_RETIRED process.output is now background.output, and its cursor is a byte offset: a number from process.output is a character offset and cannot be reused. Call background.output with no cursor to read from byte 0, then follow the cursor it returns.',
   'process.kill':
     'process.kill: E_RETIRED process.kill is now background.stop; same id and signal. Call background.stop.',
   'process.list':
@@ -725,7 +809,9 @@ export const services = {
       const handler = HANDLERS[name]
       if (handler === undefined) {
         const retired = RETIRED_TOOLS[name]
-        if (retired !== undefined) throw new Error(retired)
+        if (retired !== undefined) {
+          throw new Error(typeof retired === 'function' ? await retired(ctx) : retired)
+        }
         throw new Error(`unknown tool "${name}"`)
       }
       return await handler(ctx, readArgs(args, name))
