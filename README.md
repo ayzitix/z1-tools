@@ -135,9 +135,9 @@ redirecting the entry.
 
 ### z1's own state
 
-A project's transcripts live in `<workspace>/z1`, and the marker file
-`.z1-sessions` in it says the folder is z1's, not the project's (the session
-package's default is `<repo>/z1`; see `@z1/session/paths`). These tools treat
+A project's transcripts live in `<repo>/.z1/transcripts`. The marker file
+`.z1-sessions` identifies both the current folder and a legacy `z1/` store.
+These tools treat
 that folder as z1's own state: `list` and `tree` show each name of it once as
 `(z1 state, ignored)` and never descend, `glob` and `grep` skip it and count each
 name as one ignored path, and a base rooted inside it answers
@@ -158,15 +158,10 @@ with /sessions, not file tools`. `shell` is **not** filtered: it can still
 modify the store (and anything else the grant reaches), so there the prompt, not
 the guard, is the only protection.
 
-The verdict is re-read on every call: `<workspace>/z1/.z1-sessions` is
-re-`stat`ed by each guard and never memoised, so a store created or removed
-mid-process is refused or released immediately. The extra `stat` costs about
-60 µs per check. Only a `z1/` carrying the marker is affected: a repository
-that genuinely has a `z1/` source directory (the SDK itself) keeps it fully
-visible and writable. Detection covers the default `<workspace>/z1`, and
-`sessionRoot` resolves it, so a `z1 -> realz1` symlink is covered too: writes
-through the symlink or through its real target are both refused (reads remain
-allowed). A store moved elsewhere by `Z1_SESSIONS_DIR` (or by the session
+The guards and walks check the markers under `<workspace>/.z1/transcripts`
+and `<workspace>/z1` on every call. The real path is also checked, so moving
+or writing through an alias is refused. A store moved elsewhere by
+`Z1_SESSIONS_DIR` (or by the session
 package's fallback root outside the workspace) and a store with another name
 are not recognised and stay reachable by file tools, so the manifest grant is
 the only bound there.

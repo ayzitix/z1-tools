@@ -11,7 +11,7 @@ import { test } from 'node:test'
 import { join } from 'node:path'
 import { chmod, mkdir, readFile, stat } from 'node:fs/promises'
 
-import { keptModeNotes, readTool, statTool, writeTool } from '../lib/fs.js'
+import { keptModeNotes, moveTool, readTool, statTool, writeTool } from '../lib/fs.js'
 import { applyPatch } from '../lib/patch.js'
 import {
   MAX_GREP_LINE_CHARS,
@@ -146,6 +146,25 @@ test('glob rejects an unterminated class and a bare slash clearly', async () => 
     const slash = await rejection(globTool(ctx, { pattern: '/' }))
     assert.match(slash.message, /^glob\.pattern is not a valid glob: "\/" is not a file pattern$/)
     assert.equal(await globTool(ctx, { pattern: '[ab].txt' }), 'a.txt\nb.txt\n… (2 files walked)')
+  })
+})
+
+test('the marked transcript folder under .z1 is hidden and write-protected', async () => {
+  await withWorkspace(async (workspace, ctx) => {
+    await writeFile(workspace, '.z1/transcripts/.z1-sessions', '')
+    await writeFile(workspace, '.z1/transcripts/example.txt', 'transcript-only\n')
+    await writeFile(workspace, '.z1/plan.json', '{}\n')
+
+    const listing = await listTool(ctx, { path: '.z1', recursive: true })
+    assert.match(listing, /transcripts \(z1 state, ignored\)/)
+    assert.match(listing, /plan\.json/)
+    assert.doesNotMatch(listing, /example\.txt/)
+    assert.match(await readTool(ctx, { path: '.z1/transcripts/example.txt' }), /transcript-only/)
+    await assert.rejects(
+      writeTool(ctx, { path: '.z1/transcripts/example.txt', content: 'changed' }),
+      /own session store/,
+    )
+    await assert.rejects(moveTool(ctx, { from: '.z1', to: 'moved-state' }), /own session store/)
   })
 })
 
