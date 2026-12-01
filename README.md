@@ -14,7 +14,7 @@ decides how far it can reach.
 
 ## Repository and install
 
-Current version: **0.4.0** (`manifest.json`, id `com.z1.tools`).
+Current version: **0.5.2** (`manifest.json`, id `com.z1.tools`).
 
 ```sh
 git clone https://github.com/ayzitix/z1-tools ~/Projects/z1-tools
@@ -64,6 +64,7 @@ a text channel, and a command whose output is not text is reported as
 | `mkdir` | `{ path, mode?, recursive? }` | `created <path>[ with mode 0755]` (the real mode after umask) or `exists <path> (directory)` |
 | `move` | `{ from, to, overwrite? }` | `moved <from> -> <to>[ (copied across devices)][, replaced the previous entry]` |
 | `image.read` | `{ path \| data, name?, mime? }` | `{ image, text }`; `text` is `image · <name> · <mime> · <w>×<h> · <size>[ · extension says .png]` |
+| `social.search` | `{ source, action, input, limit?, country? }` | Public source items with their citation URLs and the backend used |
 | `shell` | `{ command, args?, cwd?, timeoutMs?, stdin?, env?, maxOutputBytes? }` | `exit <code>` / `killed <signal> (…)`, then stdout/stderr |
 | `background.start` | `{ command, args?, cwd?, env? }` | `started <id> — running (pid N)` and the next call to make |
 | `background.output` | `{ id, cursor?, limit? }` | status, byte cursor range, `---`, output text |
@@ -87,6 +88,24 @@ be fed to `read`'s `offset`.
 The schema does not mark either pair `required` (they are alternatives); the
 tool rejects a call with neither pair, and one that passes both pairs with
 different values.
+
+### Social media search
+
+Install [research-sources](https://github.com/SamuelZ12/research-sources) with
+`uv tool install research-sources==0.2.1` and ensure `rsrc` is on `PATH`.
+`social.search` supports `search` and `read` for `hn` and `appstore`, and
+public `read` for `x` and `reddit`. `input` is a query for search or an item
+ID or URL for read. The App Store accepts a two-letter `country` storefront.
+
+For example, search Hacker News with
+`{"source":"hn","action":"search","input":"Playwright","limit":5}`.
+Reddit reads use Arctic Shift, an archive that can omit recent threads or
+comments. Source failures are reported by code and successful lookups return
+an empty list when there are no results. These routes use public sources and
+do not load a browser profile or session cookies.
+To look up X or Reddit by keywords, use `web.search` with `site: "x.com"` or
+`site: "reddit.com"` and then pass the resulting post or thread URL to
+`social.search`. An X profile URL does not identify a post.
 
 ### Paths
 

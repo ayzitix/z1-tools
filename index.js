@@ -60,6 +60,7 @@ import { applyPatch } from './lib/patch.js'
 import { toolMutations } from './lib/mutations.js'
 import { LEGACY_TODO_PATH, PLAN_PATH, planRead, planWrite, taskRemove, taskUpdate } from './lib/plan.js'
 import { resolvePath } from './lib/paths.js'
+import { researchSchema, researchTool } from './lib/research.js'
 import { globTool, grepTool, listTool, treeTool } from './lib/search.js'
 import {
   listTool as backgroundListTool,
@@ -361,7 +362,7 @@ export const TOOL_SCHEMAS = [
   {
     name: 'background.start',
     description:
-      'Start a command that does not exit (a dev server, a watcher, a long build) and return its task id immediately; the child outlives the call and its output goes to .z1/bg/<id>/out.log. Use `shell` for anything that exits. Read it with `background.output`, stop it with `background.stop`, see everything with `background.list`. Not a sandbox: the same process grant as `shell` decides which executables are reachable.',
+      'Start a managed background task, such as a dev server, watcher or long build, and return its task id immediately. Pass the executable and its arguments. On Windows, Z1 hides the task console. Bind local preview servers to loopback. Output goes to .z1/bg/<id>/out.log. Read it with `background.output`, stop it with `background.stop`, and list tasks with `background.list`. The same process grant as `shell` applies.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -686,6 +687,7 @@ export const TOOL_SCHEMAS = [
       },
     },
   },
+  researchSchema,
 ]
 
 /** The handler behind every advertised name; one entry per `TOOL_SCHEMAS` name. */
@@ -715,6 +717,7 @@ export const HANDLERS = {
   'plan.write': planWrite,
   'task.update': taskUpdate,
   'task.remove': taskRemove,
+  'social.search': researchTool,
 }
 
 /**
@@ -766,6 +769,7 @@ async function retiredTodoWrite(ctx) {
  * is awaited before it is thrown.
  */
 export const RETIRED_TOOLS = {
+  'research.sources': 'research.sources: E_RETIRED research.sources is now social.search. Call social.search with the same arguments.',
   'todo.write': retiredTodoWrite,
   'todo.read': 'todo.read: E_RETIRED todo.read is retired; call plan.read.',
   // A tool rename is a breaking change to a saved prompt, and a resumed
